@@ -8,11 +8,14 @@
 
 > ## 📢 维护状态（2026-08）
 >
-> 项目已恢复维护。**请升级到 v2.6.1** — 它修掉了一个命令执行漏洞：
+> 项目已恢复维护。**请升级到 v2.9.0 或更高版本** — 更早的版本有已知的安全问题：
 >
 > ```bash
 > uvx mcp-feedback-enhanced@latest
 > ```
+>
+> **v2.9.0 的重要变更：**
+> - 🔒 **修复 DNS rebinding**（私下报告的 `GHSA-r627-jm6x-pj5r`）：恶意网页可以把自己的域名指向 `127.0.0.1`，读取你的会话；绑定 `0.0.0.0` 时还能改设置、代替你提交反馈。服务器现在会检查 Host header，并要求每次启动时生成的 token。**用法改变：** 请从服务器打开、或打印在 MCP log 里的网址打开 Web UI（网址带有 token）；用主机名连接时，要把名称列入 `MCP_WEB_ALLOWED_HOSTS`。详见 [SECURITY.md](SECURITY.md)。
 >
 > **v2.6.1 的重要变更：**
 > - 🔒 **移除命令执行功能**：修复 [#219](https://github.com/Minidoracat/mcp-feedback-enhanced/issues/219)（未认证 WebSocket 可执行任意程序）。原本的 blocklist 只挡 shell metacharacter，但因为使用 `shell=False`，metacharacter 本来就不是风险点——`cat`、`curl`、`wget`、`python` 等可直接执行；且自动执行命令**默认为启用**。此功能已完全移除，不会再提供。详见 [SECURITY.md](SECURITY.md)。
@@ -200,13 +203,14 @@ pip install uv
 |------|------|-----|------|
 | `MCP_DEBUG` | 调试模式 | `true`/`false` | `false` |
 | `MCP_WEB_HOST` | Web UI 主机绑定 | IP 地址或主机名 | `127.0.0.1` |
+| `MCP_WEB_ALLOWED_HOSTS` | 请求的 Host header 额外允许的主机名；`localhost`、任何 IP 地址与 `MCP_WEB_HOST` 的值始终允许，其他名称返回 400 | 逗号分隔的主机名，不含端口、不区分大小写、不支持通配符 | 未设置 |
 | `MCP_WEB_PORT` | Web UI 端口（`0` 表示由系统分配可用端口，每次启动可能不同） | `0`、`1024-65535` | `8765` |
 | `MCP_DESKTOP_MODE` | 桌面应用程序模式 | `true`/`false` | `false` |
 | `MCP_LANGUAGE` | 强制指定网页界面语言（也用于返回给 AI 的错误信息） | `zh-TW`/`zh-CN`/`en` | 未设置 |
 
 **`MCP_WEB_HOST` 说明**：
 - `127.0.0.1`（默认）：仅本地访问，**建议保持此设置**
-- `0.0.0.0`：绑定所有网络接口。⚠️ **不建议**：Web UI 与 `/ws` 端点**没有任何认证机制**，任何能连到该端口的人都能读取会话内容（含项目路径与 AI 摘要）并提交反馈。远程开发请改用 SSH 端口转发（见常见问题）。
+- `0.0.0.0`：绑定所有网络接口。⚠️ **不建议**：v2.9.0 起 Web UI 需要服务器打开的网址里的 token，但 token 与整个会话都走明文 HTTP，能监听网络的人都截得到。远程开发请改用 SSH 端口转发（见常见问题）。
 
 **`MCP_LANGUAGE` 说明**：
 - 只接受 `zh-TW`（繁体中文）、`zh-CN`（简体中文）、`en`（英文）这三个值，前后空格会忽略；其他值（例如 `ja`、`EN`、`zh_TW` 或空字符串）一律忽略，视同未设置
@@ -302,13 +306,14 @@ make quick-check                                        # 快速检查并自动�
 A: **建议使用 SSH 端口转发**（安全，不暴露服务）：
 
 1. 使用默认配置（`MCP_WEB_HOST`: `127.0.0.1`）
-2. 设置 SSH 端口转发：
+2. 设置 SSH 端口转发（本地端口不必和远程相同）：
    - **VS Code Remote SSH**: 按 `Ctrl+Shift+P` → "Forward a Port" → 输入 `8765`
    - **Cursor SSH Remote**: 手动添加端口转发规则（端口 8765）
-3. 在本地浏览器打开：`http://localhost:8765`
+3. 等 AI 调用 `interactive_feedback`。每次打开浏览器，MCP log 都会打印含 token 的网址（不需要 `MCP_DEBUG`）：`http://127.0.0.1:8765/?token=…`
+4. 复制整段网址，把 `127.0.0.1:8765` 换成你转发后的本地地址（例如 `localhost:8765`；用 `ssh -L 9999:localhost:8765` 时是 `localhost:9999`），在本地浏览器打开。网址一定要带 token：只打开 `http://localhost:8765` 会看到「这个网址需要 token」的说明页。
 
-> ⚠️ 旧版 README 曾建议设置 `MCP_WEB_HOST=0.0.0.0` 直接对外开放。**已不再建议**：
-> Web UI 与 `/ws` 端点没有认证机制，对外绑定等同于让同网段任何人读取你的会话内容并提交反馈。
+> ⚠️ 旧版 README 曾建议设置 `MCP_WEB_HOST=0.0.0.0` 直接对外开放。**仍然不建议**：
+> token 与会话内容都走明文 HTTP，网络路径上的人截到 token 后就能读取你的会话并提交反馈。
 
 详细解决方案请参考：[SSH Remote 环境使用指南](docs/zh-CN/ssh-remote/browser-launch-issues.md)
 

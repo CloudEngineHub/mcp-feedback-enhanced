@@ -31,16 +31,18 @@ sequenceDiagram
     MCP->>MCP: 環境偵測（結果只寫進除錯日誌）
     MCP->>+WM: launch_web_feedback_ui()
 
-    Note over WM: 會話建立
+    Note over WM: 取得 feedback_lock（前一個呼叫還在等回饋就排隊）
     WM->>WM: create_session()
 
     WM->>+FastAPI: 啟動 Web 伺服器（尚未啟動時）
     FastAPI-->>-WM: 伺服器就緒
 
-    WM->>Browser: smart_open_browser(url)
+    WM->>Browser: smart_open_browser(get_server_url())
     Note over Browser: 智慧開啟瀏覽器<br/>偵測活躍分頁
 
-    Browser->>+FastAPI: GET /
+    Browser->>+FastAPI: GET /?token=…
+    FastAPI-->>-Browser: 303 → /，設定 token cookie
+    Browser->>+FastAPI: GET /（帶 cookie）
     FastAPI->>FastAPI: TemplateResponse("feedback.html")
     FastAPI-->>-Browser: HTML 頁面
 
@@ -113,7 +115,9 @@ flowchart TD
     START[AI 呼叫 interactive_feedback] --> VALIDATE[timeout 鉗制到 60-86400 秒]
     VALIDATE --> ENV[環境偵測<br/>只寫除錯日誌]
     ENV --> MANAGER[取得 WebUIManager<br/>單例實例，首次建立時決定埠]
-    MANAGER --> CREATE[create_session<br/>每次呼叫都建立新會話]
+    MANAGER --> LOCK{feedback_lock<br/>前一個呼叫還在等?}
+    LOCK -->|輪到| CREATE[create_session<br/>每次呼叫都建立新會話]
+    LOCK -->|排到只剩 30 秒| BUSY[回傳「回饋介面忙碌」<br/>要 AI 結束任務]
 
     CREATE --> SERVER[啟動 FastAPI 伺服器<br/>尚未啟動時]
     SERVER --> MODE{桌面模式?}
@@ -151,10 +155,14 @@ flowchart TD
 #### 2.1 環境偵測與適應
 - `is_remote_environment()`（`server.py`）依序檢查：WSL 一律不算遠端；`SSH_CONNECTION`、`SSH_CLIENT`、`SSH_TTY`；`REMOTE_CONTAINERS`、`CODESPACES`；`/.dockerenv`；Windows 的 `SESSIONNAME` 含 `RDP`；Linux 沒有 `DISPLAY`。結果只寫進除錯日誌與 `get_system_info` 的輸出，不改變任何行為，也不會建立 SSH 隧道。
 - `is_wsl_environment()`（`web/utils/browser.py`）只在 Linux 上可能為真：`/proc/version` 含 `microsoft` 或 `wsl`、設了 `WSL_DISTRO_NAME`／`WSL_INTEROP`／`WSLENV`、或存在 `/mnt/c` 等 WSL 路徑。
-- 開啟瀏覽器（`smart_browser_open()`）：桌面模式不開；WSL 依序試 `cmd.exe /c start`、`powershell.exe Start-Process`、`wslview`；其他環境用 Python 的 `webbrowser.open`。開不了時在 stderr 印出網址，請使用者手動開啟。
+- 開啟瀏覽器（`smart_browser_open()`）：桌面模式不開；WSL 依序試 `cmd.exe /c start`、`powershell.exe Start-Process`、`wslview`；其他環境用 Python 的 `webbrowser.open`。`WebUIManager.open_browser()` 不論成功與否都在 stderr 印出含 token 的網址（成功「已開啟瀏覽器：…」，失敗「無法自動開啟瀏覽器，請手動開啟：…」），開不了時請使用者手動開啟。
 
 #### 2.2 智慧會話管理
-`WebUIManager.create_session(project_directory, summary)` 每次呼叫都建立新的 `WebFeedbackSession` 並設為目前會話：
+`launch_web_feedback_ui()` 先取得 `WebUIManager.feedback_lock`：前一個呼叫還在等回饋時，後到的呼叫排隊，等它送出、逾時或關閉介面（斷線寬限到期）才繼續（#142）。排隊的時間從這次的 `timeout` 扣掉；排到只剩 `QUEUE_RESERVE_SECONDS`（30 秒）仍未輪到時拋出 `FeedbackUIBusyError`，`interactive_feedback` 回傳「回饋介面忙碌」的文字，要 AI 結束任務、不要再次呼叫。客戶端取消排隊中的呼叫時，它直接離開隊伍，不建立會話。
+
+排隊時頁面只顯示正在等回饋的那個請求，沒有排隊提示。A 送出回饋時 B 沿用同一個頁面；A 逾時或介面被關閉時，舊連線已清掉，B 另開頁面。如果 IDE 停止某次呼叫時沒有通知伺服器（沒送 `notifications/cancelled`），這個請求會繼續佔住頁面到逾時，之後的呼叫都排在它後面；在頁面上送出任何內容，或關掉頁面等斷線寬限（75 秒）到期，就會換到下一個請求。伺服器分不出「同一個對話再呼叫一次」和「另一個對話的呼叫」，所以不自動取代。
+
+輪到後，`WebUIManager.create_session(project_directory, summary)` 建立新的 `WebFeedbackSession` 並設為目前會話（`create_session()` 本身不排隊）：
 - 舊會話若是「已提交」，推進為「已完成」，並留在 `sessions` 字典供 `/api/all-sessions` 查詢
 - 舊會話有 WebSocket 連線時，把連線直接轉給新會話，之後由 `smart_open_browser()` 送出 `session_updated`
 - 沒有舊連線時設定 `_pending_session_update`，等新 WebSocket 連線建立時送出 `session_updated`
@@ -163,7 +171,7 @@ flowchart TD
 #### 2.3 動態埠管理
 埠在 `WebUIManager` 初始化時決定：
 - `MCP_WEB_PORT=0`：綁定埠 0，由系統分配可用埠
-- 其他情況以 `MCP_WEB_PORT`（1024-65535，無效時用 8765）或預設 8765 為偏好埠，交給 `PortManager.find_free_port_enhanced()`：偏好埠可用就用；被本專案或 uvicorn/fastapi 的 Python 行程佔用時先嘗試結束它；否則往上找最多 100 個埠，再往下找；都找不到時拋出 `RuntimeError`
+- 其他情況以 `MCP_WEB_PORT`（1024-65535，無效時用 8765）或預設 8765 為偏好埠，交給 `PortManager.find_free_port_enhanced()`：偏好埠可用就用；被佔用時不終止佔用的行程，往上找最多 100 個埠（不超過 65535），再往下找；都找不到時拋出 `RuntimeError`
 
 ### 3. Web UI 連線建立與初始化
 
@@ -177,7 +185,9 @@ sequenceDiagram
     participant I18N as 國際化
 
     Note over Browser,I18N: 頁面載入流程
-    Browser->>+FastAPI: GET /
+    Browser->>+FastAPI: GET /?token=…
+    FastAPI-->>-Browser: 303 → /，設定 token cookie
+    Browser->>+FastAPI: GET /（帶 cookie）
     FastAPI->>+Template: TemplateResponse("feedback.html")
     Template-->>-FastAPI: 完整頁面
     FastAPI-->>-Browser: HTML + CSS + JS
@@ -187,7 +197,7 @@ sequenceDiagram
     Note over Browser,Session: WebSocket 連線建立
     Browser->>Browser: 載入 JavaScript 模組
     Browser->>+WS: 建立 WebSocket 連線 (/ws)
-    WS->>WS: 檢查 Origin 與活躍會話
+    WS->>WS: 檢查 Host、token cookie、Origin 與活躍會話
     WS->>Session: session.websocket = websocket
     WS-->>-Browser: connection_established
 
@@ -216,7 +226,7 @@ sequenceDiagram
 
 #### 3.2 WebSocket 連線處理
 `/ws`（`websocket_endpoint()`）的處理順序：
-1. Origin 不受信任時以代碼 4003 關閉；沒有活躍會話時以代碼 4004 關閉
+1. Host header 不允許時以代碼 4000 關閉；沒有正確的 token cookie 時以代碼 4001 關閉；Origin 的 host:port 不等於 Host header 時以代碼 4003 關閉；沒有活躍會話時以代碼 4004 關閉（以上都在 accept 前，瀏覽器只看到握手失敗，關閉碼是 1006）
 2. 接受連線，`session.websocket = websocket`（取代舊連線），呼叫 `session.on_client_connected()`
 3. 送出 `connection_established`；有 `_pending_session_update` 時接著送 `session_updated` 並清除標記，否則送 `status_update`
 4. 迴圈讀取文字訊息並交給 `handle_websocket_message()`；會話已切換或連線不符時結束迴圈
@@ -267,7 +277,8 @@ result = await interactive_feedback(
 #### 2. 智慧會話切換
 ```mermaid
 flowchart TD
-    CALL[AI 再次呼叫] --> CREATE[create_session<br/>建立新會話]
+    CALL[AI 再次呼叫] --> WAIT[取得 feedback_lock<br/>前一個還在等就排隊]
+    WAIT --> CREATE[create_session<br/>建立新會話]
     CREATE --> OLD{舊會話有 WebSocket?}
     OLD -->|是| TRANSFER[把連線轉給新會話]
     OLD -->|否| PENDING[標記待送的會話更新]
@@ -564,10 +575,9 @@ stateDiagram-v2
 重連由 `WebSocketManager`（`websocket-manager.js`）處理，連線狀態經 `onConnectionStatusChange` 交給 `ConnectionMonitor`（`connection-monitor.js`）顯示：
 
 - **關閉碼決定是否重連**（`handleClose()`、`shouldAttemptReconnect()`）：
-  - `4004`（沒有活躍會話）：顯示斷線，不重連
   - `1000`（正常關閉，例如伺服器清理會話時以 `reason="會話清理"` 關閉）：不重連
   - 瀏覽器回報離線（`offline` 事件）：不重連；恢復上線（`online` 事件）時把重連次數歸零，1 秒後重新連線
-  - 其他關閉碼：重連，直到 `MAX_RECONNECT_ATTEMPTS`（5 次）用完，之後提示「WebSocket 連線失敗，請重新整理頁面重試」
+  - 其他關閉碼：重連，直到 `MAX_RECONNECT_ATTEMPTS`（5 次）用完，之後提示「WebSocket 連線失敗，請重新整理頁面重試」。伺服器在 accept 前拒絕連線（Host、token、Origin 不符或沒有活躍會話）時，瀏覽器收到的是 `1006`，也屬於這一類
 - **延遲**：指數退避，`DEFAULT_RECONNECT_DELAY`（1000 毫秒）× 2^(第 N 次 − 1)，加上 0–1 秒隨機抖動，最多 30 秒
 - **連線成功**（`handleOpen()`）：重連次數與延遲歸零，啟動心跳並送出 `get_status` 取得目前狀態
 - **心跳**：連線期間每 `DEFAULT_HEARTBEAT_FREQUENCY`（60000 毫秒）送一次 `{type: 'heartbeat', timestamp}`；收到 `heartbeat_response` 時，`ConnectionMonitor` 以送出到收到的時間差計算延遲
@@ -585,7 +595,7 @@ stateDiagram-v2
 - 收到回饋：回傳 `{"interactive_feedback", "images", "settings"}`
 - 逾時、使用者設定的會話逾時到期、或斷線寬限到期（視為關閉介面）：清理資源後拋出 `TimeoutError`
 
-`interactive_feedback` 接到 `TimeoutError` 時不當成錯誤，回傳「使用者未回應」的文字，要求 AI 結束任務、不要再次呼叫本工具。
+`interactive_feedback` 接到 `TimeoutError` 時不當成錯誤，回傳「使用者未回應」的文字，要求 AI 結束任務、不要再次呼叫本工具。排隊等不到介面時拋出的 `FeedbackUIBusyError` 是 `TimeoutError` 的子類別，先被接住，回傳「回饋介面忙碌」的文字：這次的摘要沒有顯示給使用者，所以不說使用者已離開，但一樣要求 AI 結束任務、不要再次呼叫。
 
 ## 🎯 效能優化
 
@@ -608,8 +618,9 @@ stateDiagram-v2
 - **命令執行**: 已於 v2.6.1 移除，不再提供
 
 ### 網路安全
-- **WebSocket 驗證**: 連線來源驗證
-- **跨來源控制**: 沒有 CORS 中介層；非 GET/HEAD/OPTIONS 的 `/api/*` 檢查 Origin 並要求 `application/json`
+- **存取控制**: 所有請求先檢查 Host header（擋 DNS rebinding），再檢查每次啟動產生的 token（以 cookie 保存）
+- **WebSocket 驗證**: 連線前檢查 Host、token cookie 與 Origin
+- **跨來源控制**: 沒有 CORS 中介層；非 GET/HEAD/OPTIONS 的 `/api/*` 要求 Origin 與 Host 同源並要求 `application/json`
 - **逾時保護**: 防止長時間佔用資源
 - **錯誤訊息過濾**: 避免敏感資訊洩露
 

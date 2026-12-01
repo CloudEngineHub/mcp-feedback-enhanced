@@ -15,7 +15,9 @@ class TestI18NWebIntegration:
     """I18N 與 Web UI 集成測試"""
 
     @pytest.mark.asyncio
-    async def test_i18n_in_web_templates(self, web_ui_manager, test_project_dir):
+    async def test_i18n_in_web_templates(
+        self, web_ui_manager, auth_cookies, test_project_dir
+    ):
         """測試 Web 模板中的 I18N 功能"""
         # 創建會話
         web_ui_manager.create_session(
@@ -30,29 +32,11 @@ class TestI18NWebIntegration:
 
         base_url = f"http://{web_ui_manager.host}:{web_ui_manager.port}"
 
-        async with aiohttp.ClientSession() as session:
+        async with aiohttp.ClientSession(cookies=auth_cookies) as session:
             async with session.get(f"{base_url}/") as response:
                 assert response.status == 200
                 text = await response.text()
                 assert "MCP Feedback" in text
-
-    def test_i18n_api_endpoints(self, web_ui_manager, i18n_manager):
-        """測試 I18N API 端點"""
-        import asyncio
-
-        # 啟動服務器
-        web_ui_manager.start_server()
-
-        async def test_api():
-            await asyncio.sleep(3)
-
-            # 測試語言切換 API（如果存在）
-            for lang in TestData.SUPPORTED_LANGUAGES:
-                # 這裡可以測試語言切換 API
-                # 例如 POST /api/set-language
-                pass
-
-        asyncio.run(test_api())
 
 
 class TestI18NMCPIntegration:

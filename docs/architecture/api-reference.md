@@ -31,6 +31,7 @@ async def interactive_feedback(
 MCP 內容列表：
 - 有回饋時：第一項是彙整文字回饋與圖片資訊的 `TextContent`，之後每張圖片一個 `ImageContent`
 - 等待逾時或使用者關閉介面：一個 `TextContent`，說明使用者未回應並要求 AI 結束任務、不要再呼叫本工具
+- 同一個伺服器的另一個呼叫一直佔用回饋介面，排到只剩 30 秒仍未輪到：一個 `TextContent`，說明回饋介面忙碌、這次的摘要沒有顯示給使用者，並要求 AI 結束任務、不要再呼叫本工具
 - 使用者送出空白回饋：`TextContent("使用者未提供任何回饋內容。")`
 
 #### 使用範例
@@ -62,15 +63,29 @@ def get_system_info() -> str
 
 ## 🌐 Web API
 
+### 存取控制
+
+每個 HTTP 請求與 `/ws` 依序檢查（中介層 `guard_requests`，`/ws` 在端點內自行檢查）：
+
+1. **Host header**：主機名稱必須是 `localhost`、任何 IP 位址、`MCP_WEB_HOST` 的值，或 `MCP_WEB_ALLOWED_HOSTS` 列的名稱（不比較埠），否則 HTTP 回 `400`，內文為 `Invalid Host header. Open the Web UI by IP address or localhost, or list this host name in MCP_WEB_ALLOWED_HOSTS.`（不回顯 Host 值），`/ws` 在 accept 前以代碼 `4000` 關閉。`/static/*` 也檢查。
+2. **token cookie**：除 `/static/*` 與帶正確 `?token=` 的 `GET /` 外，都要 cookie `mcp_feedback_token_<port>`（`<port>` 是瀏覽器看到的埠）。沒有或錯誤時 `/api/*` 回 `401` `{"error": "Invalid or missing token"}`，其他頁面回 401 說明頁，`/ws` 以代碼 `4001` 關閉。token 只從 `GET /` 的 query 接受，不接受 header。
+3. **Origin／Content-Type**：非 GET/HEAD/OPTIONS 的 `/api/*` 與 `/ws`，瀏覽器帶來的 Origin 的 host:port 必須等於 Host header（嚴格同源，否則 `403`／代碼 `4003`）；沒有 Origin 的請求放行（桌面殼在視窗頂層載入 `http://127.0.0.1:<port>`，Origin 本來就等於 Host）。非 GET/HEAD/OPTIONS 的 `/api/*` 另外必須是 `Content-Type: application/json`（否則 `415`）。
+
+通過這三道檢查的回應都帶 `Content-Security-Policy: frame-ancestors 'none'`，其他網頁不能用 iframe 嵌入 Web UI。FastAPI 的 `/docs`、`/redoc`、`/openapi.json` 已關閉（帶 cookie 也回 `404`）。
+
 ### HTTP 端點
 
 #### GET /
-回饋頁面主入口。有活躍會話時渲染回饋頁面（`feedback.html`），沒有時渲染等待頁面（`index.html`）。
+回饋頁面主入口。
 
-**回應**: `200 OK`（HTML）
+- 帶 `?token=<token>` 且 token 正確時，回 `303 See Other` 轉到 `/`，並設 cookie `mcp_feedback_token_<port>`（HttpOnly、SameSite=Lax、Path=/；session cookie，沒有設定到期時間，伺服器重啟後 token 就失效），token 因此不留在網址列
+- 已有正確 cookie 時，有活躍會話渲染回饋頁面（`feedback.html`），沒有時渲染等待頁面（`index.html`）
+- 其他情況回 401 說明頁（三語），說明如何取得含 token 的網址
+
+**回應**: `200 OK`（HTML）、`303 See Other`、`401 Unauthorized`（HTML）
 
 #### GET /static/{path}
-靜態資源服務（CSS、JS、圖片等）。
+靜態資源服務（CSS、JS、圖片等）。不需要 token，但仍檢查 Host header。
 
 **參數**:
 - `path`: 靜態資源路徑
@@ -143,12 +158,12 @@ def get_system_info() -> str
 
 #### 其他端點
 
-非 GET/HEAD/OPTIONS 的 `/api/*` 請求必須帶 `Content-Type: application/json`（否則 `415`），瀏覽器帶來的 Origin 必須指向本服務（否則 `403`）。
+以下端點與上方 `/api/*` 端點都需要 token cookie。非 GET/HEAD/OPTIONS 的 `/api/*` 請求必須帶 `Content-Type: application/json`（否則 `415`），瀏覽器帶來的 Origin 的 host:port 必須等於 Host header（否則 `403`）。
 
 | 方法 | 路徑 | 用途 |
 |------|------|------|
 | GET | `/api/all-sessions` | 目前行程中所有會話的即時狀態（`{"sessions": [...]}`，含 `user_messages`） |
-| POST | `/api/add-user-message` | 把一則使用者訊息記錄加到目前會話 |
+| POST | `/api/add-user-message` | 把一則使用者訊息記錄加到 `session_id` 指定的會話；沒帶或找不到時加到目前會話 |
 | GET | `/api/load-settings` | 讀取 `~/.config/mcp-feedback-enhanced/ui_settings.json`，不存在時回 `{}` |
 | POST | `/api/save-settings` | 以請求內容覆寫 `ui_settings.json` |
 | POST | `/api/clear-settings` | 刪除 `ui_settings.json` |
@@ -164,7 +179,7 @@ def get_system_info() -> str
 ws://127.0.0.1:{port}/ws
 ```
 
-連線時必須已有活躍會話，否則以代碼 `4004` 關閉；瀏覽器帶來的 Origin 不是本服務時以代碼 `4003` 關閉。一個會話只保留最新的一條連線。
+依序檢查：Host header 不允許時以代碼 `4000` 關閉；沒有正確的 token cookie 時以代碼 `4001` 關閉；瀏覽器帶來的 Origin 的 host:port 不等於 Host header 時以代碼 `4003` 關閉；沒有活躍會話時以代碼 `4004` 關閉。這些都在 accept 前，uvicorn 會改以 HTTP `403` 拒絕握手，瀏覽器只收到關閉碼 `1006`，看不到上面的代碼。一個會話只保留最新的一條連線。
 
 #### 訊息格式
 所有訊息都是 JSON 物件，以 `type` 區分種類，其他欄位與 `type` 放在同一層，沒有 `data` 包裝：
@@ -274,7 +289,7 @@ ws://127.0.0.1:{port}/ws
 def create_session(self, project_directory: str, summary: str) -> str
 ```
 
-建立新的回饋會話並設為目前會話，回傳 `session_id`。
+建立新的回饋會話並設為目前會話，回傳 `session_id`。本身不排隊；`interactive_feedback` 經 `launch_web_feedback_ui()` 呼叫時，前一個呼叫還在等回饋就先排隊（`feedback_lock`）。
 
 #### smart_open_browser()
 ```python
@@ -485,15 +500,21 @@ togglePause: function()
 
 ### HTTP 狀態碼
 - `200 OK`: 請求成功
-- `400 Bad Request`: `POST /api/log-level` 的等級無效
-- `403 Forbidden`: 非 GET/HEAD/OPTIONS 的 `/api/*` 請求 Origin 不受信任
+- `303 See Other`: `GET /?token=<token>` 的 token 正確，設好 cookie 後轉到 `/`
+- `400 Bad Request`: Host header 不允許（`Invalid Host header`），或 `POST /api/log-level` 的等級無效
+- `401 Unauthorized`: 沒有或錯誤的 token cookie（`/api/*` 回 JSON `{"error": "Invalid or missing token"}`，其他頁面回說明頁）
+- `403 Forbidden`: 非 GET/HEAD/OPTIONS 的 `/api/*` 請求 Origin 不等於 Host header
 - `404 Not Found`: 資源不存在，或 `/api/current-session`、`/api/add-user-message` 沒有活躍會話
 - `415 Unsupported Media Type`: 非 GET/HEAD/OPTIONS 的 `/api/*` 請求不是 `application/json`
 - `500 Internal Server Error`: 伺服器內部錯誤
 
 ### WebSocket 關閉碼與錯誤通知
-- `4003`: Origin 不受信任
+- `4000`: Host header 不允許
+- `4001`: 沒有或錯誤的 token cookie
+- `4003`: Origin 不等於 Host header
 - `4004`: 沒有活躍會話
+
+以上都在 accept 前送出，uvicorn 改以 HTTP `403` 拒絕握手，瀏覽器只收到 `1006`；只有 Starlette `TestClient` 這類 ASGI 測試工具看得到這些代碼。
 
 沒有 `error` 訊息類型或錯誤碼列舉；伺服器以 `notification` 訊息的 `code` 與 `severity` 告知前端。
 
@@ -545,7 +566,7 @@ class SessionStatus(Enum):
 - 記憶體使用監控
 
 ### 跨域設定
-沒有 CORS 中介層，伺服器不核准任何跨來源請求。非 GET/HEAD/OPTIONS 的 `/api/*` 與 `/ws` 會檢查 Origin，詳見 [部署指南的安全設定](./deployment-guide.md#安全設定)。
+沒有 CORS 中介層，伺服器不核准任何跨來源請求。所有請求先檢查 Host header 與 token cookie，非 GET/HEAD/OPTIONS 的 `/api/*` 與 `/ws` 另外檢查 Origin，詳見上方「存取控制」與 [部署指南的安全設定](./deployment-guide.md#安全設定)。
 
 ---
 

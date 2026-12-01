@@ -22,10 +22,11 @@ SSH Remote environment limitations:
 Keep the default `MCP_WEB_HOST` of `127.0.0.1` and use **SSH port forwarding** to reach the
 Web UI from your local machine.
 
-> ⚠️ Do **not** set `MCP_WEB_HOST=0.0.0.0`. The Web UI and `/ws` endpoint have no
-> authentication, so binding to all interfaces exposes your session content — and lets
-> anyone on the network submit feedback. SSH port forwarding achieves the same result
-> without exposing the service. See [SECURITY.md](../../../SECURITY.md).
+> ⚠️ Do **not** set `MCP_WEB_HOST=0.0.0.0`. Since v2.9.0 the Web UI needs a per-session
+> token, but on `0.0.0.0` the token and your session content travel over plain HTTP, so
+> anyone who can watch the network can capture the token and then read your session and
+> submit feedback. SSH port forwarding achieves the same result without exposing the
+> service. See [SECURITY.md](../../../SECURITY.md).
 
 MCP Feedback Enhanced uses port **8765** by default, but you can customize the port:
 
@@ -39,23 +40,29 @@ When the AI model calls the `interactive_feedback` tool, the system will automat
 
 ### Step 3: Check Port and Connect
 
-If the browser doesn't launch automatically, you need to manually connect to the Web UI:
+Every time the server opens the browser, the MCP log prints the Web UI URL with its token, without needing
+Debug mode: `已開啟瀏覽器：<URL>` ("browser opened: <URL>") on success, or `無法自動開啟瀏覽器，請手動開啟：<URL>`
+("cannot open the browser automatically, please open: <URL>") on failure — for example
+`http://127.0.0.1:8765/?token=…`. If the browser doesn't launch automatically, or it opened on the remote
+machine where you cannot see it, connect manually with that URL.
 
 #### Method 1: Check Port Forwarding
 Check your SSH Remote environment's port forwarding settings to find the corresponding local port:
 
 ![Connect to URL](../images/ssh-remote-connect-url.png)
 
-#### Method 2: Use Debug Mode
-Enable Debug mode in your IDE, select "Output" → "MCP Log" to see the Web UI URL:
+#### Method 2: Check the MCP Log
+In your IDE, select "Output" → "MCP Log" to see the Web UI URL (with its `?token=` part). Debug mode is not required:
 
 ![Debug Mode Port View](../images/ssh-remote-debug-port.png)
 
 ### Step 4: Open in Local Browser
 
-1. Copy the URL (usually `http://localhost:8765` or another port)
-2. Paste and open in your local browser
-3. Start using the Web UI for feedback
+1. Copy the whole URL from the MCP log, including `?token=…` (for example `http://127.0.0.1:8765/?token=…`)
+2. Replace `127.0.0.1:8765` with the local address of your port forward — usually `localhost:8765`;
+   the local port does not have to match (after `ssh -L 9999:localhost:8765`, use `localhost:9999`)
+3. Paste and open it in your local browser. The token is then kept in a cookie and removed from the address bar
+4. Start using the Web UI for feedback
 
 ## Port Forwarding Setup
 
@@ -63,12 +70,12 @@ Enable Debug mode in your IDE, select "Output" → "MCP Log" to see the Web UI U
 1. Press `Ctrl+Shift+P` in VS Code
 2. Type "Forward a Port"
 3. Enter the port number (default 8765)
-4. Access `http://localhost:8765` in your local browser
+4. Open the URL from the MCP log in your local browser, with `127.0.0.1:8765` replaced by the forwarded local address (e.g. `http://localhost:8765/?token=…`)
 
 ### Cursor SSH Remote
 1. Check Cursor's port forwarding settings
 2. Manually add port forwarding rule (port 8765)
-3. Access the forwarded port in your local browser
+3. Open the URL from the MCP log in your local browser, with `127.0.0.1:8765` replaced by the forwarded local address
 
 ## Important Reminders
 
@@ -78,8 +85,8 @@ Enable Debug mode in your IDE, select "Output" → "MCP Log" to see the Web UI U
 ### ✅ Correct Process
 1. Wait for AI model to call MCP tool
 2. System automatically starts Web UI
-3. Check port forwarding or Debug logs
-4. Open corresponding URL in local browser
+3. Check port forwarding and the MCP log
+4. Open the URL from the MCP log (with its token) in your local browser, using the forwarded local address
 
 ## Frequently Asked Questions
 
@@ -87,13 +94,19 @@ Enable Debug mode in your IDE, select "Output" → "MCP Log" to see the Web UI U
 A: SSH Remote environment is headless with no graphical interface, so browsers cannot be launched directly. You need to access through port forwarding in your local browser.
 
 ### Q: How to confirm if Web UI started successfully?
-A: Check IDE's Debug output or MCP Log. If you see "Web UI started" message, it means successful startup.
+A: Check the MCP Log. Each time the Web UI is opened, it prints `已開啟瀏覽器：<URL>` ("browser opened: <URL>") or `無法自動開啟瀏覽器，請手動開啟：<URL>` ("cannot open the browser automatically, please open: <URL>"). Either line means the server is running.
 
 ### Q: What if the port is occupied?
 A: Modify the port number in MCP settings, or wait for the system to automatically select another available port.
 
 ### Q: Can't find port forwarding settings?
-A: Check your SSH Remote tool documentation, or use Debug mode to view the URL in MCP Log.
+A: Check your SSH Remote tool documentation, or copy the URL from the MCP log (printed every time the browser is opened; Debug mode is not required).
+
+### Q: I see a page titled "This address needs a token". What now?
+A: Since v2.9.0 the Web UI only accepts the URL the server opens, which carries a token generated each time the MCP server starts. Bookmarks, a hand-typed `http://localhost:8765`, and tabs left open from before an MCP server restart show this page. **Solution**:
+- Ask the AI to call `interactive_feedback` again; on your own machine the right URL opens automatically
+- Remote: copy the URL containing `?token=` from the MCP log, and replace the host and port with your forwarded address
+- Make sure the browser accepts cookies: after the first visit, the token is kept in a cookie
 
 ### Q: Why am I not receiving new MCP feedback?
 A: There might be a WebSocket connection issue. **Solution**: Simply refresh the browser page to re-establish the WebSocket connection.

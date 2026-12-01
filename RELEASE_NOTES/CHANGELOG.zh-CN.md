@@ -2,6 +2,89 @@
 
 本文件记录了 **MCP Feedback Enhanced** 的所有版本更新内容。
 
+## [v2.9.2] - 未发布 - 同时到达的调用改为排队，选端口不再终止其他程序
+
+### 🌟 版本亮点
+- 同一个 MCP 服务器还在等反馈时，另一个对话的调用会排队，不再抢走第一个对话的页面。
+- 首选端口被占用时改用下一个可用端口，不再终止占用它的程序。
+
+### 🐛 问题修复
+- **第二个调用抢走还在等反馈的会话**（[#142](https://github.com/Minidoracat/mcp-feedback-enhanced/issues/142)）：服务器还在等 A 的反馈时又收到 B 的调用，B 会取代 A 成为唯一的活跃会话并接管同一个页面，之后提交的反馈都进到 B，A 只能等到超时。现在后到的调用排队：A 提交反馈、超时或界面被关闭后，B 才创建会话；A 提交反馈时 B 沿用同一个页面，A 超时或界面被关闭时 B 另开页面。排队的时间从 B 的 timeout 扣除；排到只剩 30 秒仍未轮到时，B 返回“反馈界面忙碌”，要求 AI 结束任务、不要再调用，因为这次的摘要没有显示给用户。页面发送到 `/api/add-user-message` 的消息记录也改为带上会话 ID，切换到下一个会话时不会记错。
+- **首选端口被占用时，会终止占用它的程序**：非测试模式下，首选端口（`MCP_WEB_PORT` 或默认的 8765）若被命令行含 `mcp-feedback-enhanced` 的程序，或命令行含 `uvicorn`、`fastapi` 的 Python 程序占用，服务器会终止它再使用这个端口。被终止的可能是你自己的开发服务器，或另一个 IDE 窗口里正在等反馈的 MCP 服务器。现在一律改找下一个可用端口。
+- **首选端口设为 65535 且被占用时无法启动**：向上找下一个端口会试 65536，抛出 `OverflowError`，服务器启动失败。现在超过 65535 的端口视为不可用，改为向下查找。
+
+### 📋 使用说明
+- 两个 IDE 窗口各自启动 MCP 服务器时，后启动的会改用下一个端口（例如 8766）并打开自己的页面。想固定端口，请各自设置 `MCP_WEB_PORT`。
+- SSH 远程只转发 8765 时，若 8765 已被占用（例如旧的服务器进程还在），服务器会改用 8766 之后的端口：请按 MCP 日志打印的网址转发那个端口。
+- 排队时页面只显示正在等反馈的那个请求，没有排队提示。如果 IDE 停止某次调用时没有通知服务器，这个请求会继续占住页面到超时，之后的调用都排在它后面：在页面上提交任何内容，或关闭页面等 75 秒，就会切换到下一个请求。
+
+### ✅ 测试
+- `test_concurrent_feedback_calls.py`：第二个调用排队，A 收到自己的反馈后 B 沿用同一个页面；A 的界面被关闭或 A 被取消时，界面交给 B；排队超时返回“忙碌”且不影响 A；客户端取消排队中的调用时不创建会话，排队时间从 timeout 扣除；忙碌的返回要求 AI 停止，但不说用户已离开；消息记录记到指定的会话。
+- `test_port_manager.py`：命令行含 `uvicorn` 与 `mcp-feedback-enhanced` 的程序占用首选端口时，改用其他端口且该程序仍在运行；首选端口 65535 被占用时向下查找，不抛出 `OverflowError`；删除测试旧清理规则的两个测试。
+
+---
+
+## [v2.9.1] - 2026-11-30 - 加强 Web UI 防护并修复 IPv6 启动失败
+
+### 🌟 版本亮点
+- 其他网页不能再把 Web UI 放进 iframe 显示，用不到的 API 文档页也已关闭。
+- `MCP_WEB_HOST=::` 搭配 `MCP_WEB_PORT=0` 可以正常启动了。
+
+### 🔒 安全修复
+- **同一台主机其他端口的网页可以嵌入 Web UI**（[#270](https://github.com/Minidoracat/mcp-feedback-enhanced/issues/270)）：对 `SameSite=Lax` 的 token cookie 来说，同一台主机其他端口的网页算同站，所以能在 iframe 里带着 cookie 加载完整的 Web UI。现在通过访问检查的响应都带 `Content-Security-Policy: frame-ancestors 'none'`。
+- **关闭 FastAPI 的 `/docs`、`/redoc`、`/openapi.json`**（[#270](https://github.com/Minidoracat/mcp-feedback-enhanced/issues/270)）：带着 token cookie 就能打开，而且 `/docs` 会从 cdn.jsdelivr.net 加载 JavaScript。现在一律返回 404。
+- **`MCP_API_CACHE_AGE` 改为发送 `Cache-Control: private`**（[#270](https://github.com/Minidoracat/mcp-feedback-enhanced/issues/270)），不再是 `public`，`/api/*` 的响应只让浏览器自己缓存。默认值（`0`，不缓存）不变。
+
+### 🐛 问题修复
+- **`MCP_WEB_HOST=::` 搭配 `MCP_WEB_PORT=0` 启动失败**（[#271](https://github.com/Minidoracat/mcp-feedback-enhanced/issues/271)）：选端口时用的是 IPv4 socket，绑定不了 `::`，启动时抛出 `socket.gaierror`。现在 IPv6 地址改用 IPv6 socket；主机名照旧以 IPv4 解析。
+
+### 🧹 代码清理
+- **不再特别放行桌面 WebView 来源**（[#272](https://github.com/Minidoracat/mcp-feedback-enhanced/issues/272)）：原本 `tauri://localhost`、`https://tauri.localhost`、`http://tauri.localhost` 都被当成可信的 Origin，但桌面壳是直接加载 `http://127.0.0.1:<port>`，Origin 本来就等于 Host（已在 Windows、macOS、Linux 确认）。现在只有不带 Origin 的请求例外放行。
+- **移除 Web UI 对 WebSocket 关闭码 4004 的处理**（[#272](https://github.com/Minidoracat/mcp-feedback-enhanced/issues/272)）：服务器在 `accept()` 前就拒绝握手，浏览器只会收到 1006，按一般断线重连。行为不变。
+
+### 📋 使用说明
+- **Web UI 不能再放进 iframe 显示**，请用浏览器标签页或桌面应用打开。其他网站的页面从 v2.9.0 起本来就无法在 iframe 里使用：浏览器在那里不发送 token cookie，iframe 只会显示 401 说明页。
+
+### ✅ 测试
+- `test_host_and_token.py`：带正确 cookie 时 API 文档路径返回 404；页面带 `frame-ancestors 'none'`；`MCP_WEB_HOST=::` 搭配 `MCP_WEB_PORT=0` 能选到端口。
+- `test_gzip_compression.py`：`/api/*` 缓存用 `private`。
+- 几乎什么结果都会通过的测试改为检查实际结果（[#272](https://github.com/Minidoracat/mcp-feedback-enhanced/issues/272)）：没有会话时的 `/ws`（代码 4004）、静态文件请求（原本请求的文件不存在）、没有会话时的 `/api/current-session`（404），以及拒绝压缩的请求；另外删掉一个恒真的检查与一个没有断言的测试。
+
+---
+
+## [v2.9.0] - 2026-11-30 - 以 Host 检查与每次启动的 token 挡下 DNS rebinding
+
+### 🌟 版本亮点
+- 网页不能再用 DNS rebinding 读取你的会话或代替你提交反馈：服务器会检查 Host header，Web UI 也需要每次启动时生成的 token。
+- 服务器自动打开的网址带有 token（`http://127.0.0.1:<port>/?token=…`）；第一次打开后换成 cookie，地址栏不再保留 token。
+- 通过 SSH 转发到不同本地端口时，现在可以正常提交反馈。
+
+### 🔒 安全修复
+- **修复 Web UI 的 DNS rebinding**：私下报告的 `GHSA-r627-jm6x-pj5r`。服务器接受任何 Host header，也没有认证。域名被改指向 `127.0.0.1` 的网页，在浏览器看来与 Web UI 同源，因此默认设置下就能读取会话内容（AI 摘要、项目路径、反馈记录、设置）；绑定 `0.0.0.0` 或 `::` 时还能写入设置、劫持 `/ws` 代替用户提交反馈，等于对 AI agent 做 prompt injection。v2.8.2 的 Origin 检查挡不住：读取请求从来不检查 Origin，而 rebinding 后 Origin 本来就等于 Host。影响 2.8.6 及更早的所有版本。
+  - **Host 检查**：每个 HTTP 请求（含 `/static/*`）与 `/ws` 的主机名必须是 `localhost`、任何 IP 地址、`MCP_WEB_HOST` 的值，或 `MCP_WEB_ALLOWED_HOSTS` 列出的名称；不符时 HTTP 返回 **400** `Invalid Host header`，`/ws` 在 `accept()` 前以代码 4000 关闭。不比较端口。rebinding 的请求带的一定是攻击者的域名，不可能是 IP 地址。
+  - **每次启动的 token**：Web 服务器每次启动以 `secrets.token_urlsafe(32)` 生成一个 token，同一个 MCP server 进程里的每次 AI 调用都沿用它。`GET /?token=<token>` 以 303 跳转到 `/`，并设置 cookie `mcp_feedback_token_<port>`（HttpOnly、SameSite=Lax；session cookie，没有设置过期时间，服务器重启后 token 就失效）。页面、`/api/*`、`/ws` 都需要这个 cookie，`/static/*` 不需要。没有 cookie 时 `/api/*` 返回 **401** `{"error": "Invalid or missing token"}`，其他页面返回三语的 401 说明页，`/ws` 以代码 4001 关闭。token 只在 `GET /` 的网址参数中被接受，不接受 header。
+  - **严格同源**：会改变状态的 `/api/*` 请求与 `/ws`，Origin 的 host:port 必须等于 Host header，取代 v2.8.2 的规则（loopback 名称加服务器端口；只有绑定通配地址时才比较 Host）。没有 Origin 的请求与桌面 WebView 来源照旧放行；403（`/ws` 为代码 4003）与 415 不变。
+  - 仍然存在的已知限制（以同一个用户身份运行的本地程序读得到 token、token 会出现在浏览器的命令行、cookie 不区分端口、绑定 `0.0.0.0` 时 token 走明文 HTTP）列在 [SECURITY.md](https://github.com/Minidoracat/mcp-feedback-enhanced/blob/main/SECURITY.md)。
+  - 感谢报告者提供详尽的分析。
+
+### 🐛 问题修复
+- **转发到不同本地端口时提交不了反馈**：用 `ssh -L 9999:localhost:8765` 这类转发时，v2.6.1～v2.8.6 页面打得开，但 `/ws` 与写入被 Origin 检查挡掉。现在从头到尾都能正常使用。
+- **绑定 `0.0.0.0` 或 `::` 时打开错误网址**：服务器原本打开 `http://0.0.0.0:8765`（Windows 的浏览器连不上），或无效的 `http://:::8765`。现在改为打开 `127.0.0.1` 或 `[::1]`。
+
+### 📋 使用说明
+- **书签与手动输入的 `http://localhost:8765`** 现在会看到 401 说明页：让 AI 再调用一次 `interactive_feedback`，就会自动打开正确的网址。浏览器必须允许 cookie。
+- **MCP 服务器重启后**，旧标签页连不回去；AI 下次调用时会打开新网址。
+- **网址在哪里看**：服务器每次自动打开浏览器，MCP log（stderr）都会打印含 token 的网址，不需要 `MCP_DEBUG`：成功时打印「已開啟瀏覽器：<网址>」，失败时打印「無法自動開啟瀏覽器，請手動開啟：<网址>」。远程使用时，复制含 `?token=` 的网址，把主机与端口换成你转发后的地址。
+- **用 `curl` 监控服务**：返回 401 代表服务在运行。
+- **用主机名打开 Web UI 现在需要 `MCP_WEB_ALLOWED_HOSTS`**：以前用主机名（例如 `devbox.lan`、Tailscale MagicDNS、`.local` 名称）打开 Web UI 的人，升级后会看到 **400** `Invalid Host header. Open the Web UI by IP address or localhost, or list this host name in MCP_WEB_ALLOWED_HOSTS.`。请改用 IP 地址或 `localhost`，或把名称加进新环境变量 `MCP_WEB_ALLOWED_HOSTS`（逗号分隔、不含端口、不区分大小写、不支持通配符）。`localhost`、任何 IP 地址与 `MCP_WEB_HOST` 的值始终允许。
+
+### ✅ 测试
+- `test_host_and_token.py` —— 以 rebinding 的 Host 重放报告中的读取、写入与 `/ws` 请求，确认返回 400／4000；覆盖 token 换 cookie、没有 cookie 时的 401／4001，以及 SSH 转发到不同端口的端到端流程。
+- `test_websocket_origin.py`、`test_cross_site_writes.py` —— 改为严格同源规则。
+- 集成测试新增一条对真实服务器的负向测试。
+
+---
+
 ## [v2.8.6] - 2026-11-30 - 图片大小上限修正
 
 ### 🌟 版本亮点

@@ -120,7 +120,7 @@ async def interactive_feedback(
 ) -> list[TextContent | ImageContent]:
     # 1. 環境偵測（is_remote_environment／is_wsl_environment，只寫 debug log）
     # 2. 專案目錄不存在時改用目前工作目錄；timeout 經 resolve_feedback_timeout() 鉗制
-    # 3. launch_web_feedback_ui()：建立會話、啟動 Web 服務、開啟介面並等待回饋
+    # 3. launch_web_feedback_ui()：前一個呼叫還在等回饋就排隊（#142），輪到後建立會話、啟動 Web 服務、開啟介面並等待回饋
     # 4. save_feedback_to_file() 把回饋存成臨時 JSON
     # 5. 以 create_feedback_text() 與 process_images() 組成回傳內容
 ```
@@ -144,7 +144,9 @@ async def interactive_feedback(
 flowchart TD
     START[AI 助手呼叫] --> VALIDATE[整理參數<br/>目錄不存在改用 cwd<br/>timeout 鉗制在 60 到 86400 秒]
     VALIDATE --> MANAGER[get_web_ui_manager]
-    MANAGER --> SESSION[create_session<br/>建立新會話]
+    MANAGER --> QUEUE{feedback_lock<br/>前一個呼叫還在等?}
+    QUEUE -->|輪到| SESSION[create_session<br/>建立新會話]
+    QUEUE -->|排到只剩 30 秒| BUSY[回傳回饋介面忙碌<br/>請 AI 結束任務]
     SESSION --> LAUNCH[伺服器未啟動時 start_server]
     LAUNCH --> MODE{桌面模式?}
     MODE -->|是| DESKTOP[launch_desktop_app]
@@ -158,10 +160,12 @@ flowchart TD
     SAVE --> PROCESS[create_feedback_text<br/>process_images]
     PROCESS --> RETURN[回傳結果給 AI]
     NORESP --> RETURN
+    BUSY --> RETURN
 
     style START fill:#e3f2fd
     style RETURN fill:#e8f5e8
     style NORESP fill:#fff3e0
+    style BUSY fill:#fff3e0
 ```
 
 **參數說明**：
@@ -179,6 +183,9 @@ flowchart TD
 
 # 使用者未回應（逾時或關閉介面）
 [TextContent(type="text", text="使用者未回應（...）。請視為使用者已離開...")]  # no_response_text()
+
+# 回饋介面忙碌（排隊等不到，這次的摘要沒有顯示給使用者）
+[TextContent(type="text", text="回饋介面忙碌（...），這次的摘要沒有顯示給使用者...")]  # ui_busy_text()
 
 # 錯誤回傳
 [TextContent(type="text", text=ErrorHandler.format_user_error(e, include_technical=False))]
@@ -232,7 +239,7 @@ def get_i18n_manager() -> I18nManager: ...
 - **分類日誌**: 不同模組使用不同前綴
 - **安全輸出**: 輸出到 stderr 避免干擾 MCP 通訊
 - **編碼處理**: stderr 無法編碼時改以 ASCII 替代字元輸出，stderr 不存在時靜默略過
-- **使用者提示**: `user_notice()` 不受 `MCP_DEBUG` 控制，用於「請手動開啟網址」這類必須讓使用者看到的訊息
+- **使用者提示**: `user_notice()` 不受 `MCP_DEBUG` 控制，用於「已開啟瀏覽器：<網址>」「無法自動開啟瀏覽器，請手動開啟：<網址>」這類必須讓使用者看到的訊息
 
 **使用方式**：
 ```python
@@ -254,6 +261,8 @@ class WebUIManager:
         self.sessions: dict[str, WebFeedbackSession] = {}  # 保留用於向後兼容
         self.server_thread: threading.Thread | None = None
         self.desktop_app_instance: Any = None
+        self.auth_token = secrets.token_urlsafe(32)  # 每次啟動一個，AI 每次呼叫沿用
+        self.allowed_hosts: frozenset[str]           # MCP_WEB_ALLOWED_HOSTS，小寫、逗號分隔
 
 _web_ui_manager: WebUIManager | None = None
 
@@ -265,7 +274,7 @@ def get_web_ui_manager() -> WebUIManager:
 ```
 
 **核心職責**：
-- **會話管理**: 單一活躍會話的建立、更新、清理
+- **會話管理**: 單一活躍會話的建立、更新、清理；`feedback_lock` 讓同時到達的回饋請求排隊，一次只服務一個（#142）
 - **伺服器控制**: 在背景執行緒啟動 uvicorn（`start_server`），以及停止服務（`stop`）
 - **瀏覽器控制**: 智慧開啟瀏覽器，避免重複視窗
 - **資源管理**: 自動清理過期資源和錯誤處理
@@ -283,13 +292,14 @@ async def smart_open_browser(self, url: str) -> bool:
     """有活躍分頁就送 session_updated 通知，否則呼叫 open_browser()"""
 
 def open_browser(self, url: str) -> bool:
-    """呼叫 smart_browser_open()；開不了時用 user_notice() 在 stderr 印出網址"""
+    """呼叫 smart_browser_open()；不論成功與否都用 user_notice() 在 stderr 印出含 token 的網址"""
 
 async def launch_desktop_app(self, url: str) -> bool:
     """桌面模式啟動桌面殼"""
 
 def get_server_url(self) -> str:
-    """回傳 http://{host}:{port}"""
+    """回傳開給瀏覽器與桌面殼的網址 http://{host}:{port}/?token={auth_token}；
+    綁 0.0.0.0／:: 時 host 改用 127.0.0.1／[::1]。含 token，不是可以再接路徑的 base URL"""
 
 def cleanup_expired_sessions(self) -> int: ...
 def cleanup_sessions_by_memory_pressure(self, force: bool = False) -> int: ...
@@ -372,7 +382,7 @@ class WebFeedbackSession:
         """單向推進狀態，終態回傳 False"""
 ```
 
-AI 每次呼叫都由 `WebUIManager.create_session()` 建立新會話，不會更新既有會話。
+AI 每次呼叫輪到時都由 `WebUIManager.create_session()` 建立新會話，不會更新既有會話；前一個呼叫還在等回饋時，後到的呼叫先在 `launch_web_feedback_ui()` 排隊。
 
 **狀態枚舉**：
 ```python
@@ -421,8 +431,11 @@ self._init_basic_components()
 
 **中介層與安全**：
 - 沒有 CORS 中介層，也沒有全域 exception handler
-- `setup_routes()` 註冊 `reject_cross_site_writes` 中介層：對 `/api/*` 的 GET/HEAD/OPTIONS 以外請求，`Origin` 不通過 `is_allowed_origin()` 回 403，`Content-Type` 不是 `application/json` 回 415
-- `/ws` 端點同樣先驗 `Origin`，不符以 code 4003 關閉
+- `setup_routes()` 註冊 `guard_requests` 中介層，每個 HTTP 請求依序檢查：
+  1. `is_allowed_host(host_header, bound_host, extra_hosts)`：Host 必須是 `localhost`、IP 位址、`MCP_WEB_HOST` 或 `MCP_WEB_ALLOWED_HOSTS` 列的名稱，否則回 400 `Invalid Host header`（`/static/*` 也檢查）
+  2. token：`GET /?token=<auth_token>` 回 303 轉到 `/` 並設 cookie `mcp_feedback_token_<瀏覽器看到的埠>`；`/static/*` 以外的請求都要這個 cookie，否則 `/api/*` 回 401 JSON、其他頁面回 401 說明頁
+  3. `/api/*` 的 GET/HEAD/OPTIONS 以外請求：`Origin` 不通過 `is_allowed_origin(origin, host_header)`（Origin 的 host:port 必須等於 Host）回 403，`Content-Type` 不是 `application/json` 回 415
+- `/ws` 端點在 accept 前依序檢查 Host（不符以 code 4000 關閉）、token cookie（4001）、`Origin`（4003）
 
 **核心功能**：
 - **HTTP 路由處理**: 頁面與 JSON API 端點
@@ -516,7 +529,7 @@ async def index(request: Request):
 ```python
 @manager.app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket, lang: str = "zh-TW"):
-    # 先驗 Origin（不符以 4003 關閉）；沒有活躍會話以 4004 關閉
+    # 依序驗 Host（4000）、token cookie（4001）、Origin（4003）；沒有活躍會話以 4004 關閉
     await websocket.accept()
     session.websocket = websocket      # 只登記最新一條連線
     session.on_client_connected()
@@ -853,7 +866,7 @@ WebSocketManager.prototype.send = function(data) {
 
 `processMessage()` 自行處理 `connection_established`、`heartbeat_response`、`ping`（回 `pong`）與 `update_timeout_settings`，所有訊息再交給 `onMessage` 回呼（`FeedbackApp.handleWebSocketMessage()`）；`startHeartbeat()` 依 `heartbeatFrequency`（60000 毫秒）定期送出 `heartbeat`。
 
-斷線時 `handleClose()` 依關閉碼決定是否重連：`4004`（沒有活躍會話）與 `1000`（正常關閉）不重連，瀏覽器離線時也不重連；其他情況由 `handleReconnection()` 以指數退避（1 秒 × 2^(N−1)，加 0–1 秒抖動，最多 30 秒）重連，最多 5 次。連線成功時 `handleOpen()` 把重連次數歸零。
+斷線時 `handleClose()` 一律顯示斷線並呼叫 `handleReconnection()`，由 `shouldAttemptReconnect()` 決定是否重連：`1000`（正常關閉）與瀏覽器離線時不重連；其他情況以指數退避（1 秒 × 2^(N−1)，加 0–1 秒抖動，最多 30 秒）重連，最多 5 次。伺服器拒絕連線（Host、token、Origin 不符或沒有活躍會話）都在 accept 前，瀏覽器只收到 `1006`，因此照一般斷線重連。連線成功時 `handleOpen()` 把重連次數歸零。
 
 **connection-monitor.js - 連線監控**：
 - `ConnectionMonitor` 從 `WebSocketManager` 的 `onConnectionStatusChange` 接收連線狀態，更新右上角狀態與統計面板
@@ -1082,21 +1095,19 @@ class PortManager:
         """先嘗試 bind；失敗時再用 psutil 確認是否真的有處理程序在 LISTEN"""
 
     @staticmethod
-    def find_free_port_enhanced(preferred_port: int = 8765, auto_cleanup: bool = True,
-                                host: str = "127.0.0.1", max_attempts: int = 100) -> int:
-        """偏好埠可用就用；被占用且 auto_cleanup 時，只終止本專案或 uvicorn/fastapi 的
-        Python 處理程序；仍不可用就往上找 max_attempts 個，再往下找（不低於 1024），
+    def find_free_port_enhanced(preferred_port: int = 8765, host: str = "127.0.0.1",
+                                max_attempts: int = 100) -> int:
+        """偏好埠可用就用；被占用時不終止佔用的處理程序（可能是使用者自己的服務或另一個
+        正在等回饋的實例），往上找 max_attempts 個（不超過 65535），再往下找（不低於 1024），
         都找不到拋 RuntimeError"""
 
     @staticmethod
-    def find_process_using_port(port: int) -> dict[str, Any] | None: ...
-    @staticmethod
-    def kill_process_on_port(port: int, force: bool = False) -> bool: ...
+    def find_process_using_port(port: int) -> dict[str, Any] | None: ...  # 只用於記錄
     @staticmethod
     def get_port_status(port: int, host: str = "127.0.0.1") -> dict[str, Any]: ...
 ```
 
-**埠的決定順序**（`WebUIManager.__init__`）：`MCP_WEB_PORT` 環境變數（1024–65535，或 `0` 表示由系統分配）> 預設 8765，再交給 `find_free_port_enhanced()`；`MCP_TEST_MODE=true` 時不清理占用的處理程序。`start_server()` 啟動前若埠又被占用，會以 `auto_cleanup=False` 再找一次；uvicorn 啟動時遇到「位址已在使用中」則改用下一個埠，最多重試 5 次。
+**埠的決定順序**（`WebUIManager.__init__`）：`MCP_WEB_PORT` 環境變數（1024–65535，或 `0` 表示由系統分配）> 預設 8765，再交給 `find_free_port_enhanced()`；不論是否為測試模式，都不終止佔用埠的處理程序。`start_server()` 啟動前若埠又被占用，會再找一次；uvicorn 啟動時遇到「位址已在使用中」則改用下一個埠，最多重試 5 次。
 
 ### 會話清理流程
 
@@ -1214,7 +1225,7 @@ tests/
 
 **pre-commit (提交檢查)**：
 - 通用檔案檢查（pre-commit-hooks v5.0.0）：行尾空白、檔尾換行、合併衝突標記、YAML/TOML/JSON 語法、大檔案（1000 KB）、檔名大小寫衝突、可執行檔 shebang、統一 LF 行尾
-- ruff-pre-commit v0.17.2 的 `ruff-check`（`--fix`）與 `ruff-format`
+- ruff-pre-commit v0.17.3 的 `ruff-check`（`--fix`）與 `ruff-format`
 - mypy 與 bandit hook 目前在設定檔中註解停用（mypy 由 CI 執行）
 - 不執行測試
 
@@ -1222,7 +1233,7 @@ tests/
 
 **uv (現代 Python 包管理)**：
 - 快速依賴解析
-- `uv sync --dev` 安裝 `[dependency-groups]` 的開發依賴（ruff、mypy、pre-commit 等）；`uv.lock` 列在 `.gitignore`，不進版本控制，CI 每次重新解析依賴，因此 lint 工具釘死版本（`ruff==0.17.2`、`mypy==2.4.0`），ruff 版本要和 `.pre-commit-config.yaml` 的 `ruff-pre-commit` rev 一起升級
+- `uv sync --dev` 安裝 `[dependency-groups]` 的開發依賴（ruff、mypy、pre-commit 等）；`uv.lock` 列在 `.gitignore`，不進版本控制，CI 每次重新解析依賴，因此 lint 工具釘死版本（`ruff==0.17.3`、`mypy==2.4.1`），ruff 版本要和 `.pre-commit-config.yaml` 的 `ruff-pre-commit` rev 一起升級
 - 開發環境隔離
 - 跨平台支援
 

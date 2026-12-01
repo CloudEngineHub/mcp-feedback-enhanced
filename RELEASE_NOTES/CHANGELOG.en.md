@@ -2,6 +2,89 @@
 
 This document records all version updates for **MCP Feedback Enhanced**.
 
+## [v2.9.2] - Unreleased - Concurrent Calls Queue, and Port Selection No Longer Kills Other Programs
+
+### 🌟 Highlights
+- While an MCP server is still waiting for feedback, a call from another conversation now waits its turn instead of taking over the first conversation's page.
+- When the preferred port is taken, the server uses the next free port instead of killing the program that holds it.
+
+### 🐛 Bug Fixes
+- **A second call took over a session that was still waiting for feedback** ([#142](https://github.com/Minidoracat/mcp-feedback-enhanced/issues/142)): when call B arrived while the server was waiting for feedback on call A, B replaced A as the only active session and took over the same page, so all later feedback went to B and A could only wait for its timeout. Later calls now queue: B creates its session only after A gets feedback, times out or has its UI closed. If A gets feedback, B reuses the same page; if A times out or its UI is closed, B opens a new page. The time B spends in the queue comes out of B's timeout; if B has not got its turn with 30 seconds left, it returns a "feedback UI busy" result that tells the AI to finish and not call again, because this summary was never shown to the user. The message record that the page sends to `/api/add-user-message` now carries the session ID too, so it is not filed under the next session.
+- **A taken preferred port killed the program holding it**: outside test mode, if the preferred port (`MCP_WEB_PORT` or the default 8765) was held by a process whose command line contained `mcp-feedback-enhanced`, or by a Python process whose command line contained `uvicorn` or `fastapi`, the server killed that process and took the port. It could be your own development server, or the MCP server of another IDE window that was waiting for feedback. The server now always moves on to the next free port.
+- **Startup failed when the preferred port was 65535 and taken**: the search for the next port tried 65536 and raised `OverflowError`, so the server did not start. Ports above 65535 now count as unavailable, and the search moves down instead.
+
+### 📋 Usage Instructions
+- If two IDE windows each start an MCP server, the one that starts second uses the next port (for example 8766) and opens its own page. Set `MCP_WEB_PORT` for each server if you want fixed ports.
+- If you forward only port 8765 over SSH and 8765 is already taken (for example by an old server process), the server now uses 8766 or a later port: forward the port shown in the URL that the MCP log prints.
+- While calls queue, the page shows only the request that is waiting for feedback; there is no queue indicator. If the IDE stops a call without telling the server, that request keeps the page until it times out and later calls wait behind it: submit anything on the page, or close the page and wait 75 seconds, to move on to the next request.
+
+### ✅ Tests
+- `test_concurrent_feedback_calls.py` — a second call queues, and after A gets its own feedback, B reuses the same page; when A's UI is closed or A is cancelled, the UI passes to B; a queue timeout returns "busy" and leaves A alone; a cancelled queued call creates no session, and the queue time comes out of the timeout; the busy result tells the AI to stop without saying that the user left; message records go to the named session.
+- `test_port_manager.py` — when a process whose command line contains `uvicorn` and `mcp-feedback-enhanced` holds the preferred port, another port is picked and the process keeps running; when the preferred port 65535 is taken, the search moves down without raising `OverflowError`; the two tests for the old cleanup rule are removed.
+
+---
+
+## [v2.9.1] - 2026-11-30 - Web UI Hardening and an IPv6 Startup Fix
+
+### 🌟 Highlights
+- Other web pages can no longer show the Web UI inside a frame, and the unused API documentation pages are off.
+- `MCP_WEB_HOST=::` with `MCP_WEB_PORT=0` now starts.
+
+### 🔒 Security
+- **Pages on other local ports could frame the Web UI** ([#270](https://github.com/Minidoracat/mcp-feedback-enhanced/issues/270)): for the `SameSite=Lax` token cookie, a page on another port of the same host counts as the same site, so it could load the full Web UI in an iframe with the cookie attached. Every response that passes the access checks now carries `Content-Security-Policy: frame-ancestors 'none'`.
+- **FastAPI's `/docs`, `/redoc` and `/openapi.json` are off** ([#270](https://github.com/Minidoracat/mcp-feedback-enhanced/issues/270)): they opened with the token cookie, and `/docs` loaded JavaScript from cdn.jsdelivr.net. They now return 404.
+- **`MCP_API_CACHE_AGE` now sends `Cache-Control: private`** ([#270](https://github.com/Minidoracat/mcp-feedback-enhanced/issues/270)) instead of `public`, so only the browser may cache `/api/*` responses. The default (`0`, no caching) is unchanged.
+
+### 🐛 Bug Fixes
+- **`MCP_WEB_HOST=::` with `MCP_WEB_PORT=0` failed at startup** ([#271](https://github.com/Minidoracat/mcp-feedback-enhanced/issues/271)): the port was picked with an IPv4 socket, which cannot bind `::`, so startup stopped with `socket.gaierror`. IPv6 addresses now get an IPv6 socket; host names still resolve over IPv4 as before.
+
+### 🧹 Cleanup
+- **No more exception for desktop WebView origins** ([#272](https://github.com/Minidoracat/mcp-feedback-enhanced/issues/272)): `tauri://localhost`, `https://tauri.localhost` and `http://tauri.localhost` were accepted as `Origin`, but the desktop shell loads `http://127.0.0.1:<port>` directly, so its `Origin` already equals the `Host` (checked on Windows, macOS and Linux). Only requests without an `Origin` are still exempt.
+- **Removed the Web UI's handling of WebSocket close code 4004** ([#272](https://github.com/Minidoracat/mcp-feedback-enhanced/issues/272)): the server refuses the handshake before `accept()`, so the browser only ever sees code 1006 and reconnects as after any other disconnect. Behaviour is unchanged.
+
+### 📋 Usage Instructions
+- **The Web UI can no longer be shown inside an iframe.** Open it in a browser tab or in the desktop app. Pages on other sites could not use it in a frame since v2.9.0 either: the browser does not send the token cookie there, so the frame only showed the 401 help page.
+
+### ✅ Tests
+- `test_host_and_token.py` — the API documentation paths return 404 with a valid cookie; pages carry `frame-ancestors 'none'`; `MCP_WEB_HOST=::` with `MCP_WEB_PORT=0` picks a port.
+- `test_gzip_compression.py` — `/api/*` caching uses `private`.
+- Tests that accepted almost any result now check the actual result ([#272](https://github.com/Minidoracat/mcp-feedback-enhanced/issues/272)): `/ws` without a session (code 4004), the static file request (it asked for a file that does not exist), `/api/current-session` without a session (404) and a request that refuses compression. One always-true check and one test without assertions were removed.
+
+---
+
+## [v2.9.0] - 2026-11-30 - Blocking DNS Rebinding with a Host Check and a Per-Session Token
+
+### 🌟 Highlights
+- Web pages can no longer use DNS rebinding to read your session or submit feedback in your place: the server checks the `Host` header, and the Web UI needs a token generated at every start.
+- The URL the server opens carries the token (`http://127.0.0.1:<port>/?token=…`); after the first visit it is swapped for a cookie and removed from the address bar.
+- Forwarding over SSH to a different local port now works, feedback included.
+
+### 🔒 Security
+- **DNS rebinding against the Web UI fixed**: reported privately as `GHSA-r627-jm6x-pj5r`. The server accepted any `Host` header and had no authentication. A page whose domain was re-pointed to `127.0.0.1` counted as same-origin in the browser, so with the default settings it could read the session content (AI summary, project path, feedback history, settings); when bound to `0.0.0.0` or `::` it could also overwrite settings and take over `/ws` to submit feedback in your place, which amounts to prompt injection into the AI agent. The v2.8.2 Origin check did not help: reads were never Origin-checked, and after rebinding the `Origin` equals the `Host`. Affects 2.8.6 and earlier.
+  - **Host check**: every HTTP request (`/static/*` included) and `/ws` must carry a host name that is `localhost`, an IP address, the value of `MCP_WEB_HOST`, or a name in `MCP_WEB_ALLOWED_HOSTS`; otherwise HTTP gets **400** `Invalid Host header` and `/ws` is closed with code 4000 before `accept()`. The port is not compared. A rebound request always carries the attacker's domain name, never an IP address.
+  - **Per-session token**: each Web server start generates a token with `secrets.token_urlsafe(32)`, reused by every AI call in that MCP server process. `GET /?token=<token>` redirects to `/` with a 303 and sets the cookie `mcp_feedback_token_<port>` (HttpOnly, SameSite=Lax; a session cookie with no expiry date, and the token stops working once the server restarts). Pages, `/api/*` and `/ws` all need the cookie; `/static/*` does not. Without it `/api/*` gets **401** `{"error": "Invalid or missing token"}`, other pages get a 401 help page in three languages, and `/ws` is closed with code 4001. The token is accepted only in the query string of `GET /`, never in a header.
+  - **Strict same-origin**: state-changing `/api/*` requests and `/ws` need an `Origin` whose host:port equals the `Host` header, replacing the v2.8.2 rules (loopback names on the server's port; `Origin` equal to `Host` only on a wildcard bind). Requests without `Origin` and desktop WebView origins are still allowed; 403 (`/ws`: code 4003) and 415 are unchanged.
+  - The remaining known limits — local programs running as you can read the token, the token shows up on the browser's command line, the cookie is not port-specific, and on `0.0.0.0` the token travels over plain HTTP — are listed in [SECURITY.md](https://github.com/Minidoracat/mcp-feedback-enhanced/blob/main/SECURITY.md).
+  - Thanks to the reporter for the detailed analysis.
+
+### 🐛 Bug Fixes
+- **Forwarding to a different local port could not submit feedback**: with `ssh -L 9999:localhost:8765` and the like, v2.6.1 to v2.8.6 opened the page, but the Origin check blocked `/ws` and writes. It now works end to end.
+- **Wrong URL opened on a `0.0.0.0` or `::` bind**: the server opened `http://0.0.0.0:8765`, which browsers on Windows cannot reach, or the invalid `http://:::8765`. It now opens `127.0.0.1` or `[::1]`.
+
+### 📋 Usage Instructions
+- **Bookmarks and a hand-typed `http://localhost:8765`** now show the 401 help page: ask the AI to call `interactive_feedback` again and the right URL opens automatically. The browser must accept cookies.
+- **After the MCP server restarts**, old tabs cannot reconnect; the next AI call opens a new URL.
+- **Where to find the URL**: every time the server opens the browser, the MCP log (stderr) prints the URL with its token, without needing `MCP_DEBUG`: `已開啟瀏覽器：<URL>` ("browser opened: <URL>") on success, `無法自動開啟瀏覽器，請手動開啟：<URL>` ("cannot open the browser automatically, please open: <URL>") on failure. For remote work, copy the URL with `?token=` and replace the host and port with your forwarded address.
+- **Monitoring with `curl`**: a 401 response means the service is running.
+- **Opening the Web UI by host name now needs `MCP_WEB_ALLOWED_HOSTS`**: if you reached the Web UI through a host name (for example `devbox.lan`, a Tailscale MagicDNS name or a `.local` name), after upgrading you get **400** `Invalid Host header. Open the Web UI by IP address or localhost, or list this host name in MCP_WEB_ALLOWED_HOSTS.` Use the IP address or `localhost` instead, or add the name to the new `MCP_WEB_ALLOWED_HOSTS` environment variable (comma-separated, no port, case-insensitive, no wildcards). `localhost`, any IP address and the value of `MCP_WEB_HOST` are always accepted.
+
+### ✅ Tests
+- `test_host_and_token.py` — replays the reported read, write and `/ws` requests with a rebound `Host` and checks for 400/4000; covers the token-to-cookie exchange, 401/4001 without the cookie, and an SSH forward to a different port end to end.
+- `test_websocket_origin.py`, `test_cross_site_writes.py` — updated to the strict same-origin rule.
+- Integration tests add a negative test against a real server.
+
+---
+
 ## [v2.8.6] - 2026-11-30 - Image Size Limit Fix
 
 ### 🌟 Highlights

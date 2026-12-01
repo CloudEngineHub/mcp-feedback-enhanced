@@ -9,7 +9,7 @@ MCP Feedback Enhanced 採用**單一活躍會話 + 持久化 Web UI**的創新�
 - **Web UI 加桌面模式**：介面一律由 FastAPI 提供的 Web 頁面呈現；預設用瀏覽器開啟，`MCP_DESKTOP_MODE=true` 時改用 Tauri 打包的桌面殼載入同一個頁面，桌面殼啟動失敗時自動改回瀏覽器
 - **四層架構設計**：清晰的層次分離，便於維護和擴充
 - **環境適應**：WSL 中改用 Windows 瀏覽器開啟介面；SSH 等遠端環境只偵測並寫進除錯日誌，需自行設定埠轉發
-- **單一活躍會話**：同一時間只有一個 `current_session`，每次 AI 呼叫建立新會話並取代它；舊會話留在 `sessions` 字典直到被清理
+- **單一活躍會話**：同一時間只有一個 `current_session`，每次 AI 呼叫建立新會話並取代它；舊會話留在 `sessions` 字典直到被清理。同一行程同時收到多個呼叫時，後到的排隊，等前一個送出回饋、逾時或關閉介面後才建立會話（#142）
 - **模組化設計**：每層職責明確，支援獨立開發和測試
 
 ### 技術棧概覽
@@ -33,7 +33,7 @@ MCP Feedback Enhanced 採用**單一活躍會話 + 持久化 Web UI**的創新�
 **開發工具**：
 - pytest + pytest-asyncio + pytest-timeout + pytest-cov (測試框架)
 - Ruff (lint 與格式化) + mypy (型別檢查)：`Tests` workflow 在 ubuntu 執行 `ruff check`、`ruff format --check`、`mypy`
-- pre-commit (提交檢查)：一般檔案檢查加上 Ruff v0.17.2 的 `ruff-check`、`ruff-format`；mypy hook 在設定檔中註解停用
+- pre-commit (提交檢查)：一般檔案檢查加上 Ruff v0.17.3 的 `ruff-check`、`ruff-format`；mypy hook 在設定檔中註解停用
 - uv (依賴管理)
 
 ### 系統整體架構圖
@@ -154,7 +154,7 @@ graph TB
 - 預設以瀏覽器開啟，支援具備現代瀏覽器的環境；SSH Remote 需自行設定埠轉發，WSL 改用 Windows 瀏覽器開啟
 
 **Tauri 桌面模式**（`MCP_DESKTOP_MODE=true`）：
-- `desktop_app/desktop_app.py` 依平台從 `desktop_release/` 找出打包好的 Tauri 執行檔（Windows `.exe`、macOS arm64／intel、Linux），以環境變數 `MCP_WEB_URL` 傳入 Web 服務網址後啟動
+- `desktop_app/desktop_app.py` 依平台從 `desktop_release/` 找出打包好的 Tauri 執行檔（Windows `.exe`、macOS arm64／intel、Linux），以環境變數 `MCP_WEB_URL` 傳入含 token 的 Web 服務網址（`get_server_url()`）後啟動
 - 桌面殼（`src-tauri/`）讀取 `MCP_WEB_URL` 並讓主視窗載入該網址
 - 桌面殼啟動失敗時，本行程改用瀏覽器開啟並在 stderr 印出網址；重啟 MCP 伺服器才會再試桌面
 
@@ -201,6 +201,7 @@ stateDiagram-v2
 
     note right of ActiveSession
         同一時間只有一個 current_session
+        前一個還在等回饋時，再次呼叫先排隊
         舊會話留在 sessions 直到被清理
     end note
 ```
@@ -255,7 +256,7 @@ self.current_session: WebFeedbackSession | None = None
 self.sessions: dict[str, WebFeedbackSession] = {}  # 保留用於向後兼容
 ```
 
-`current_session` 是唯一的活躍會話。每次 AI 呼叫都由 `create_session()` 建立新會話並取代它；舊會話留在 `sessions`，供 `/api/all-sessions` 查詢，直到被過期清理或記憶體壓力清理移除。
+`current_session` 是唯一的活躍會話。每次 AI 呼叫輪到時，由 `create_session()` 建立新會話並取代它；舊會話留在 `sessions`，供 `/api/all-sessions` 查詢，直到被過期清理或記憶體壓力清理移除。排隊在 `launch_web_feedback_ui()` 用 `WebUIManager.feedback_lock` 完成，`create_session()` 本身不排隊。
 
 **會話生命週期管理**：
 - 每次呼叫建立新會話；舊會話若已提交回饋，推進為已完成
@@ -338,7 +339,7 @@ textarea-height-manager → app
 **網路**：
 - **連線沿用**: 同一個分頁在多次 AI 呼叫間沿用同一條 WebSocket 連線，新會話建立時直接轉給新會話
 - **Gzip 壓縮**: 回應超過 `MCP_GZIP_MIN_SIZE`（預設 1000 位元組）時，以 `MCP_GZIP_LEVEL`（預設 6）壓縮
-- **快取標頭**: `/static/` 預設快取 3600 秒；`/api/` 預設不加快取標頭（`MCP_API_CACHE_AGE=0`），翻譯經 `/api/translations` 取得，因此預設也不快取
+- **快取標頭**: `/static/` 預設快取 3600 秒；`/api/` 預設不快取（`MCP_API_CACHE_AGE=0`，回 `no-cache, no-store, must-revalidate`），設定秒數後回 `private, max-age=<秒數>`，只讓瀏覽器快取。翻譯經 `/api/translations` 取得，因此預設也不快取
 
 **啟動**：
 - 所有 JavaScript 模組都在 `feedback.html` 以 `<script>` 標籤一次載入，沒有按需載入
@@ -512,8 +513,8 @@ graph LR
 - 圖片上傳：前端只收 `image/*` 類型、最多 10 張，大小上限可在設定中選擇；後端解碼 Base64 後依實際大小略過超過 `image_size_limit` 的圖片，單張最多 12MB
 
 **網路安全**：
-- 預設只綁定 `127.0.0.1`；沒有認證機制
-- `/ws` 與非 GET/HEAD/OPTIONS 的 `/api/*` 請求檢查 Origin；`/api/*` 的寫入請求另外要求 `Content-Type: application/json`
+- 預設只綁定 `127.0.0.1`；每個請求先檢查 Host header（擋 DNS rebinding），再檢查每次啟動產生的 token：伺服器開啟的網址帶 `?token=`，開啟後換成 HttpOnly cookie，`/static/*` 以外的請求都要這個 cookie
+- `/ws` 與非 GET/HEAD/OPTIONS 的 `/api/*` 請求要求 Origin 與 Host header 同源；`/api/*` 的寫入請求另外要求 `Content-Type: application/json`
 - 沒有 CORS 中介層，也沒有加上額外的安全標頭
 
 **資源保護**：

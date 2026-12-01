@@ -9,6 +9,7 @@ Web UI 主要管理類
 import asyncio
 import concurrent.futures
 import os
+import secrets
 import socket
 import sys
 import threading
@@ -35,6 +36,17 @@ from .routes import setup_routes
 from .utils import get_browser_opener
 from .utils.compression_config import get_compression_manager
 from .utils.port_manager import PortManager
+
+
+# 排隊輪到時至少留給使用者讀摘要、作答的秒數（#142）
+QUEUE_RESERVE_SECONDS = 30
+
+
+class FeedbackUIBusyError(TimeoutError):
+    """排隊等不到回饋介面，這次的摘要從沒顯示給使用者（#142）
+
+    繼承 TimeoutError：萬一漏接，會落到「沒有回饋」的結束指令，不會變成建議重試的一般錯誤。
+    """
 
 
 class WebUIManager:
@@ -76,9 +88,6 @@ class WebUIManager:
         else:
             debug_log(f"未設定 MCP_WEB_PORT 環境變數，使用預設端口 {preferred_port}")
 
-        # 使用增強的端口管理，測試模式下禁用自動清理避免權限問題
-        auto_cleanup = os.environ.get("MCP_TEST_MODE", "").lower() != "true"
-
         if port is not None:
             # 如果明確指定了端口，使用指定的端口
             self.port = port
@@ -90,22 +99,39 @@ class WebUIManager:
                     debug_log("測試模式：自動尋找替代端口")
                     original_port = self.port
                     self.port = PortManager.find_free_port_enhanced(
-                        preferred_port=self.port, auto_cleanup=False, host=self.host
+                        preferred_port=self.port, host=self.host
                     )
                     if self.port != original_port:
                         debug_log(f"自動切換到可用端口: {original_port} → {self.port}")
         elif preferred_port == 0:
             # 如果偏好端口為 0，使用系統自動分配
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            # IPv6 位址要開 AF_INET6 的 socket（#271）；主機名稱照舊用 IPv4 解析
+            family = socket.AF_INET6 if ":" in self.host else socket.AF_INET
+            with socket.socket(family, socket.SOCK_STREAM) as s:
                 s.bind((self.host, 0))
                 self.port = s.getsockname()[1]
             debug_log(f"系統自動分配端口: {self.port}")
         else:
             # 使用增強的端口管理
             self.port = PortManager.find_free_port_enhanced(
-                preferred_port=preferred_port, auto_cleanup=auto_cleanup, host=self.host
+                preferred_port=preferred_port, host=self.host
             )
-        self.app = FastAPI(title="MCP Feedback Enhanced")
+        # 每次啟動一個 token，只放在開給瀏覽器的網址，之後靠 HttpOnly cookie 驗證
+        # （GHSA-r627-jm6x-pj5r）。AI 每次呼叫沿用同一個，已開的分頁才能繼續更新
+        self.auth_token = secrets.token_urlsafe(32)
+        # Host 檢查之外另外放行的主機名稱（區網名稱等），逗號分隔、不含埠
+        self.allowed_hosts = frozenset(
+            name.strip().lower()
+            for name in os.getenv("MCP_WEB_ALLOWED_HOSTS", "").split(",")
+            if name.strip()
+        )
+        # 不提供 /docs、/redoc、/openapi.json：用不到，/docs 還會從 CDN 載入 JS（#270）
+        self.app = FastAPI(
+            title="MCP Feedback Enhanced",
+            docs_url=None,
+            redoc_url=None,
+            openapi_url=None,
+        )
 
         # 設置壓縮和緩存中間件
         self._setup_compression_middleware()
@@ -116,6 +142,8 @@ class WebUIManager:
         # 重構：使用單一活躍會話而非會話字典
         self.current_session: WebFeedbackSession | None = None
         self.sessions: dict[str, WebFeedbackSession] = {}  # 保留用於向後兼容
+        # 同一時間只服務一個回饋請求，後到的呼叫排隊（#142）
+        self.feedback_lock = asyncio.Lock()
 
         # 會話更新通知標記
         self._pending_session_update = False
@@ -456,7 +484,6 @@ class WebUIManager:
                         try:
                             new_port = PortManager.find_free_port_enhanced(
                                 preferred_port=self.port,
-                                auto_cleanup=False,  # 不自動清理其他進程
                                 host=self.host,
                             )
                             debug_log(f"自動切換端口: {self.port} → {new_port}")
@@ -564,14 +591,17 @@ class WebUIManager:
         time.sleep(2)
 
     def open_browser(self, url: str) -> bool:
-        """開啟瀏覽器；失敗時無條件提示使用者附上網址，讓使用者能手動開啟"""
+        """開啟瀏覽器；不論成功與否都無條件印出網址（含 token）
+
+        遠端開發時瀏覽器可能開在看不到的地方，使用者要從 MCP log 複製網址、換成轉送的位址。
+        """
         try:
             opened = get_browser_opener()(url)
         except Exception as e:
             debug_log(f"無法開啟瀏覽器: {e}")
             opened = False
         if opened:
-            debug_log(f"已開啟瀏覽器：{url}")
+            user_notice(f"已開啟瀏覽器：{url}")
         else:
             user_notice(f"無法自動開啟瀏覽器，請手動開啟：{url}")
         return opened
@@ -798,8 +828,14 @@ class WebUIManager:
             return False
 
     def get_server_url(self) -> str:
-        """獲取伺服器 URL"""
-        return f"http://{self.host}:{self.port}"
+        """開給瀏覽器與桌面殼的網址（含 token），不是可以再接路徑的 base URL
+
+        綁萬用位址時改用 loopback：0.0.0.0 在 Windows 連不上，:: 會組出無效網址。
+        """
+        host = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(self.host, self.host)
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        return f"http://{host}:{self.port}/?token={self.auth_token}"
 
     def cleanup_expired_sessions(self) -> int:
         """清理過期會話"""
@@ -1039,8 +1075,38 @@ def get_web_ui_manager() -> WebUIManager:
 async def launch_web_feedback_ui(
     project_directory: str, summary: str, timeout: int = 600
 ) -> dict:
+    """啟動 Web 回饋介面並等待用戶回饋
+
+    前一個呼叫還在等回饋時，後到的呼叫排隊，等它送出、逾時或關閉介面後才建立
+    會話，不搶走它的頁面（#142）。排隊的時間從 timeout 扣掉。
+
+    Raises:
+        FeedbackUIBusyError: 排到只剩 QUEUE_RESERVE_SECONDS 仍未輪到
+        TimeoutError: 使用者沒有回饋（逾時或關閉介面）
     """
-    啟動 Web 回饋介面並等待用戶回饋 - 重構為使用根路徑
+    manager = get_web_ui_manager()
+
+    queued_at = time.monotonic()
+    try:
+        async with asyncio.timeout(max(timeout - QUEUE_RESERVE_SECONDS, 0)):
+            await manager.feedback_lock.acquire()
+    except TimeoutError:
+        raise FeedbackUIBusyError(
+            f"另一個對話的回饋請求佔用介面，排隊 {int(time.monotonic() - queued_at)} 秒仍未輪到"
+        ) from None
+
+    try:
+        remaining = timeout - int(time.monotonic() - queued_at)
+        return await _show_and_wait_for_feedback(project_directory, summary, remaining)
+    finally:
+        manager.feedback_lock.release()
+
+
+async def _show_and_wait_for_feedback(
+    project_directory: str, summary: str, timeout: int
+) -> dict:
+    """
+    建立會話、開啟介面並等待回饋；呼叫端必須持有 manager.feedback_lock
 
     Args:
         project_directory: 專案目錄路徑
@@ -1066,8 +1132,8 @@ async def launch_web_feedback_ui(
     # 檢查是否為桌面模式
     desktop_mode = os.environ.get("MCP_DESKTOP_MODE", "").lower() == "true"
 
-    # 使用根路徑 URL
-    feedback_url = manager.get_server_url()  # 直接使用根路徑
+    # 含 token 的啟動網址；瀏覽器打開後會換成 cookie 並轉回根路徑
+    feedback_url = manager.get_server_url()
 
     if desktop_mode and not await manager.launch_desktop_app(feedback_url):
         # 桌面殼起不來（binary 缺失、被防毒隔離、glibc／Gatekeeper 擋下、隨即退出）：
